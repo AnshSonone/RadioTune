@@ -4,7 +4,8 @@ import { useEffect, useRef, useState } from "react";
 import { useRouter } from "next/navigation";
 import { Bricolage_Grotesque, Inter } from "next/font/google";
 import { fetchSearch } from "@/utils/api";
-import { SearchIcon } from "lucide-react";
+import { SearchIcon, Download } from "lucide-react";
+import { MOBILE_APP_DOWNLOAD_URL } from "@/config/mobileApp";
 import ThemeToggle from "./components/ThemeToggle";
 
 const display = Bricolage_Grotesque({
@@ -159,6 +160,15 @@ export default function Home() {
               </div>
             )}
           </div>
+
+          <a
+            href={MOBILE_APP_DOWNLOAD_URL}
+            download
+            className="mt-8 inline-flex items-center gap-2 rounded-full bg-linear-to-r from-blue-500 to-purple-600 px-5 py-3 text-sm font-semibold text-white shadow-lg transition hover:brightness-110 active:scale-95 md:hidden"
+          >
+            <Download size={16} />
+            Download mobile app
+          </a>
         </section>
       </main>
     </div>

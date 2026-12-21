@@ -34,7 +34,10 @@ import Image from "next/image";
 import YouTube from "react-youtube";
 import { fetchLyricsData, fetchNextSongs, fetchSongsData } from "@/utils/api";
 import QueueList from "./QueueList";
-import { getBlurPlaceholder } from "@/utils/image-helper";
+import {
+  startBackgroundAudio,
+  stopBackgroundAudio,
+} from "@/utils/backgroundAudio";
 
 // Turns whatever fetchLyricsData gives us into a consistent
 // [{ time, text }] shape so we can highlight the line that matches
@@ -82,18 +85,40 @@ function normalizeNextSong(t) {
   };
 }
 
+// Renders the YouTube iframe once and keeps its `videoId` prop frozen at the
+// value it was mounted with. Track changes are applied imperatively via
+// loadVideoById (see the effect in AudioPlayerBar) so react-youtube never
+// destroys/recreates the iframe mid-session.
+function PersistentYouTube({ videoId, onReady, ...props }) {
+  const [initialVideoId] = useState(videoId);
+  return (
+    <YouTube
+      videoId={initialVideoId}
+      onReady={(event) => onReady?.(event, initialVideoId)}
+      {...props}
+    />
+  );
+}
+
 export default function AudioPlayerBar() {
   const dispatch = useDispatch();
 
   // 1. YouTube API Configuration Options
+  // The player is kept at a real, visible size (no 0x0 / hidden embed) so
+  // the browser treats this tab as actively playing media and keeps audio
+  // running when the tab is backgrounded or the screen is locked.
   const opts = {
-    height: "0",
-    width: "0",
+    width: "100%",
+    height: "100%",
     playerVars: {
       autoplay: 1,
       controls: 0,
       disablekb: 1,
-      playsinline: 0,
+      playsinline: 1,
+      rel: 0,
+      modestbranding: 1,
+      iv_load_policy: 3,
+      fs: 0,
     },
   };
 
@@ -124,6 +149,8 @@ export default function AudioPlayerBar() {
   const autoQueuedTrackRef = useRef(null); // last track we already fetched "next songs" for — avoids refetching on every render
   const hasMountedTrackRef = useRef(false); // lets us skip auto-expand for whatever track is already loaded on first mount
   const queueRef = useRef(queue); // always-current queue snapshot, read inside async callbacks instead of the closed-over `queue` variable
+  const isPlayingRef = useRef(isPlaying); // latest play/pause intent, readable from visibility listeners without re-subscribing
+  const loadedVideoIdRef = useRef(null); // videoId currently loaded in the persistent player
 
   // Derived value, safe to compute before currentTrack exists — must be
   // declared before the Media Session effect below, which depends on it.
@@ -150,6 +177,34 @@ export default function AudioPlayerBar() {
   }, [queue]);
 
   useEffect(() => {
+    isPlayingRef.current = isPlaying;
+  }, [isPlaying]);
+
+  // Keep the Android foreground service (and its wake lock) alive while a
+  // track is playing so the OS does not freeze/suspend the WebView process
+  // when the app is backgrounded or the screen is locked.
+  useEffect(() => {
+    if (isPlaying) {
+      startBackgroundAudio({
+        title: currentTrack?.name,
+        artist:
+          currentTrackData?.artist?.name ||
+          currentTrack?.artist?.name ||
+          "",
+      });
+    } else {
+      stopBackgroundAudio();
+    }
+  }, [isPlaying, currentTrack, currentTrackData]);
+
+  useEffect(() => {
+    if (!currentTrack?.videoId) {
+      ytPlayerRef.current = null;
+      loadedVideoIdRef.current = null;
+    }
+  }, [currentTrack?.videoId]);
+
+  useEffect(() => {
     let interval;
 
     if (isPlaying) {
@@ -165,6 +220,27 @@ export default function AudioPlayerBar() {
 
     return () => clearInterval(interval);
   }, [isPlaying, currentTrack]);
+
+  // Switch tracks on the SAME persistent player instead of changing the
+  // videoId prop. react-youtube's shouldResetPlayer() destroys and recreates
+  // the entire iframe whenever videoId changes, and a freshly created iframe
+  // in a background tab often refuses to start unmuted playback until the
+  // tab is focused again (which made auto-advance wait for a tab switch).
+  // Calling loadVideoById on the existing player keeps its autoplay
+  // permission and lets the queue advance while the tab is hidden.
+  useEffect(() => {
+    const videoId = currentTrack?.videoId;
+    const player = ytPlayerRef.current;
+    if (!videoId || !player || typeof player.loadVideoById !== "function") return;
+    if (loadedVideoIdRef.current === videoId) return;
+
+    loadedVideoIdRef.current = videoId;
+    if (isPlayingRef.current) {
+      player.loadVideoById(videoId);
+    } else if (typeof player.cueVideoById === "function") {
+      player.cueVideoById(videoId);
+    }
+  }, [currentTrack?.videoId]);
 
   useEffect(() => {
     const player = ytPlayerRef.current;
@@ -296,12 +372,46 @@ export default function AudioPlayerBar() {
   // frozen (and therefore missed the onStateChange ENDED event), and
   // manually advance if so. Also re-syncs currentTime immediately since the
   // polling interval may have been paused while backgrounded.
+  // Additionally nudges playback back on if the browser / embedded player
+  // auto-paused us on hide or screen lock (only while the user's intent is
+  // still "playing" — never overrides an explicit pause).
   useEffect(() => {
-    const handleVisibilityChange = () => {
-      if (document.visibilityState !== "visible") return;
+    let resumeTimeoutIds = [];
 
+    const tryResumePlayback = () => {
+      const player = ytPlayerRef.current;
+      if (!player || !isPlayingRef.current) return;
+      if (typeof player.getPlayerState !== "function") return;
+      if (typeof player.playVideo !== "function") return;
+
+      const ENDED = 0;
+      const PLAYING = 1;
+      const BUFFERING = 3;
+      const state = player.getPlayerState();
+
+      // Anything that is not actively playing/buffering/finished but still
+      // wanted by the user (PAUSED 2, CUED 5, UNSTARTED -1) gets resumed.
+      if (state !== PLAYING && state !== BUFFERING && state !== ENDED) {
+        player.playVideo();
+      }
+    };
+
+    const handleVisibilityChange = () => {
       const player = ytPlayerRef.current;
       if (!player || typeof player.getPlayerState !== "function") return;
+
+      if (document.visibilityState === "hidden") {
+        // Desktop browsers throttle timers in background tabs, so the first
+        // check usually runs; on mobile the visible branch below is the
+        // reliable resume point once the screen is unlocked.
+        resumeTimeoutIds = [500, 2000].map((delay) =>
+          setTimeout(tryResumePlayback, delay),
+        );
+        return;
+      }
+
+      resumeTimeoutIds.forEach(clearTimeout);
+      resumeTimeoutIds = [];
 
       if (typeof player.getCurrentTime === "function") {
         setCurrentTime(player.getCurrentTime());
@@ -315,12 +425,17 @@ export default function AudioPlayerBar() {
         } else {
           dispatch(nextTrack());
         }
+        return;
       }
+
+      tryResumePlayback();
     };
 
     document.addEventListener("visibilitychange", handleVisibilityChange);
-    return () =>
+    return () => {
+      resumeTimeoutIds.forEach(clearTimeout);
       document.removeEventListener("visibilitychange", handleVisibilityChange);
+    };
   }, [repeatMode, dispatch]);
 
 
@@ -330,10 +445,23 @@ export default function AudioPlayerBar() {
 
   if (!currentTrack) return null;
 
-  const onPlayerReady = (event) => {
+  const onPlayerReady = (event, initialVideoId) => {
     ytPlayerRef.current = event.target;
+    loadedVideoIdRef.current = initialVideoId;
     setDuration(event.target.getDuration());
     event.target.setVolume(muted ? 0 : Math.round(volume * 100));
+
+    const targetVideoId = currentTrack?.videoId;
+    if (targetVideoId && targetVideoId !== initialVideoId) {
+      loadedVideoIdRef.current = targetVideoId;
+      if (isPlaying) {
+        event.target.loadVideoById(targetVideoId);
+      } else if (typeof event.target.cueVideoById === "function") {
+        event.target.cueVideoById(targetVideoId);
+      }
+      return;
+    }
+
     if (isPlaying) {
       event.target.playVideo();
     } else {
@@ -425,26 +553,6 @@ export default function AudioPlayerBar() {
         @keyframes eqBar { 0%, 100% { height: 30%; } 50% { height: 100%; } }
         .eq-bar { animation: eqBar 0.9s ease-in-out infinite; }
       `}</style>
-
-      {/* HIDDEN AUDIO ENGINE ELEMENT — unchanged */}
-      <div className="absolute pointer-events-none opacity-0 left-0 top-0 w-px h-px overflow-hidden">
-        <YouTube
-          key="persistent-yt-player"
-          videoId={currentTrack?.videoId}
-          opts={opts}
-          onReady={onPlayerReady}
-          onStateChange={onPlayerStateChange}
-          onError={(event) => {
-            console.error(
-              "YouTube playback error",
-              event.data,
-              "for",
-              currentTrack?.videoId,
-            );
-            dispatch(nextTrack());
-          }}
-        />
-      </div>
 
       {/* ===== MINI BAR =====
           Fully hidden (not just visually collapsed) whenever the Now
@@ -742,48 +850,71 @@ export default function AudioPlayerBar() {
               >
                 {/* INNER WRAPPER: Essential for CSS Grid height animations */}
                 <div className="min-h-0 w-full">
-                  {/* Artwork/lyrics box + vertical volume slider, side by side */}
+                  {/* Video/lyrics box + vertical volume slider, side by side.
+                      The YouTube iframe is rendered here and always kept
+                      mounted with a real, visible size (never display:none,
+                      opacity-0, or 0x0) so the browser treats this tab as
+                      actively playing audio while backgrounded / locked. */}
                   <div className="flex items-center justify-between gap-4 w-full">
-                    {activeTab === "queue" || activeTab === null ? (
-                      thumbnailUrl ? (
-                        <div className="relative w-48 h-48 sm:w-42 sm:h-42 mb-5 sm:mb-3 rounded-xl overflow-hidden shadow-2xl">
-                          <Image
-                            src={thumbnailUrl}
-                            fill
-                            sizes="192px"
-                            className="object-cover"
-                            placeholder={getBlurPlaceholder(229, 231, 235)}
-                            alt="SongTrackImage"
-                          />
-                        </div>
-                      ) : (
-                        <Music
-                          size={30}
-                          className="text-zinc-500 bg-zinc-800 w-48 h-48 p-10 sm:w-42 sm:h-42 sm:mb-3 rounded-xl opacity-80"
+                    <div className="relative w-48 h-48 sm:w-42 sm:h-42 mb-5 sm:mb-3 rounded-xl overflow-hidden shadow-2xl bg-black shrink-0">
+                      <div
+                        className={`absolute pointer-events-none bg-black transition-all duration-300 ${
+                          activeTab === "lyrics"
+                            ? "inset-x-0 top-0 h-16"
+                            : "inset-0"
+                        }`}
+                      >
+                        <PersistentYouTube
+                          key="persistent-yt-player"
+                          videoId={currentTrack?.videoId}
+                          opts={opts}
+                          onReady={onPlayerReady}
+                          onStateChange={onPlayerStateChange}
+                          onError={(event) => {
+                            console.error(
+                              "YouTube playback error",
+                              event.data,
+                              "for",
+                              currentTrack?.videoId,
+                            );
+                            dispatch(nextTrack());
+                          }}
+                          className="w-full h-full"
+                          iframeClassName="w-full h-full"
+                          title={currentTrack?.name || "YouTube player"}
                         />
-                      )
-                    ) : (
-                      <div className="w-48 h-48 sm:w-40 sm:h-40 rounded-xl overflow-y-auto no-scrollbar mb-5 sm:mb-3 py-3 shrink-0">
-                        {lyricsLoading ? (
-                          <p className="text-sm text-zinc-500 text-center mt-8">
-                            Loading lyrics...
-                          </p>
-                        ) : normalizedLyrics.length !== 0 ? (
-                          normalizedLyrics.map((line, idx) => (
-                            <p
-                              key={idx}
-                              className="text-center py-0.5 transition-all duration-300 ease-out text-white font-bold text-sm scale-100"
-                            >
-                              {line.text}
-                            </p>
-                          ))
-                        ) : (
-                          <p className="text-sm text-zinc-500 text-center mt-8">
-                            Lyrics aren't available for this track yet.
-                          </p>
-                        )}
                       </div>
-                    )}
+
+                      {activeTab === "lyrics" && (
+                        <div className="absolute inset-x-0 top-16 bottom-0 overflow-y-auto no-scrollbar py-3 px-1">
+                          {lyricsLoading ? (
+                            <p className="text-sm text-zinc-500 text-center mt-8">
+                              Loading lyrics...
+                            </p>
+                          ) : normalizedLyrics.length !== 0 ? (
+                            normalizedLyrics.map((line, idx) => (
+                              <p
+                                key={idx}
+                                ref={(el) => {
+                                  lyricLineRefs.current[idx] = el;
+                                }}
+                                className={`text-center py-0.5 transition-all duration-300 ease-out font-bold text-sm ${
+                                  idx === activeLyricIndex
+                                    ? "text-white"
+                                    : "text-white/50"
+                                }`}
+                              >
+                                {line.text}
+                              </p>
+                            ))
+                          ) : (
+                            <p className="text-sm text-zinc-500 text-center mt-8">
+                              Lyrics aren't available for this track yet.
+                            </p>
+                          )}
+                        </div>
+                      )}
+                    </div>
 
                     {/* Vertical volume slider — the panel's only volume control
                       now that the mini bar unmounts while expanded. */}
