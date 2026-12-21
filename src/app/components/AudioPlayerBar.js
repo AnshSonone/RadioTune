@@ -34,6 +34,10 @@ import Image from "next/image";
 import YouTube from "react-youtube";
 import { fetchLyricsData, fetchNextSongs, fetchSongsData } from "@/utils/api";
 import QueueList from "./QueueList";
+import {
+  startBackgroundAudio,
+  stopBackgroundAudio,
+} from "@/utils/backgroundAudio";
 
 // Turns whatever fetchLyricsData gives us into a consistent
 // [{ time, text }] shape so we can highlight the line that matches
@@ -175,6 +179,23 @@ export default function AudioPlayerBar() {
   useEffect(() => {
     isPlayingRef.current = isPlaying;
   }, [isPlaying]);
+
+  // Keep the Android foreground service (and its wake lock) alive while a
+  // track is playing so the OS does not freeze/suspend the WebView process
+  // when the app is backgrounded or the screen is locked.
+  useEffect(() => {
+    if (isPlaying) {
+      startBackgroundAudio({
+        title: currentTrack?.name,
+        artist:
+          currentTrackData?.artist?.name ||
+          currentTrack?.artist?.name ||
+          "",
+      });
+    } else {
+      stopBackgroundAudio();
+    }
+  }, [isPlaying, currentTrack, currentTrackData]);
 
   useEffect(() => {
     if (!currentTrack?.videoId) {

@@ -1,0 +1,47 @@
+diff --git a/node_modules/@capacitor/android/capacitor/src/main/java/com/getcapacitor/CapacitorWebView.java b/node_modules/@capacitor/android/capacitor/src/main/java/com/getcapacitor/CapacitorWebView.java
+index 22f6f97..026878e 100644
+--- a/node_modules/@capacitor/android/capacitor/src/main/java/com/getcapacitor/CapacitorWebView.java
++++ b/node_modules/@capacitor/android/capacitor/src/main/java/com/getcapacitor/CapacitorWebView.java
+@@ -5,6 +5,7 @@ import android.os.Build;
+ import android.util.AttributeSet;
+ import android.util.TypedValue;
+ import android.view.KeyEvent;
++import android.view.View;
+ import android.view.inputmethod.BaseInputConnection;
+ import android.view.inputmethod.EditorInfo;
+ import android.view.inputmethod.InputConnection;
+@@ -54,4 +55,34 @@ public class CapacitorWebView extends WebView {
+         }
+         return super.dispatchKeyEvent(event);
+     }
++
++    // Keep reporting the WebView as visible to Chromium while the app is
++    // backgrounded or the screen is locked. Without this, the page (and the
++    // embedded YouTube player) receives visibilitychange -> hidden and pauses
++    // playback when the user switches apps.
++
++    @Override
++    public void dispatchWindowVisibilityChanged(int visibility) {
++        super.dispatchWindowVisibilityChanged(View.VISIBLE);
++    }
++
++    @Override
++    protected void onWindowVisibilityChanged(int visibility) {
++        super.onWindowVisibilityChanged(View.VISIBLE);
++    }
++
++    @Override
++    public void onVisibilityChanged(View changedView, int visibility) {
++        super.onVisibilityChanged(changedView, View.VISIBLE);
++    }
++
++    @Override
++    public void onWindowFocusChanged(boolean hasWindowFocus) {
++        super.onWindowFocusChanged(true);
++    }
++
++    @Override
++    public void onPause() {
++        // Intentionally no-op: keep Chromium audio/JS timers running in background.
++    }
+ }
