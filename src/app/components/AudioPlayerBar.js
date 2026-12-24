@@ -3,6 +3,7 @@
 "use client";
 
 import { useEffect, useMemo, useRef, useState } from "react";
+import { usePathname } from "next/navigation";
 import { useSelector, useDispatch } from "react-redux";
 import {
   setPlaying,
@@ -21,6 +22,8 @@ import {
   VolumeX,
   Volume1,
   Heart,
+  Share2,
+  Check,
   ChevronDown,
   X,
   Shuffle,
@@ -102,6 +105,7 @@ function PersistentYouTube({ videoId, onReady, ...props }) {
 
 export default function AudioPlayerBar() {
   const dispatch = useDispatch();
+  const pathname = usePathname();
 
   // 1. YouTube API Configuration Options
   // The player is kept at a real, visible size (no 0x0 / hidden embed) so
@@ -136,6 +140,7 @@ export default function AudioPlayerBar() {
   const [expanded, setExpanded] = useState(true);
   const [activeTab, setActiveTab] = useState("queue");
   const [liked, setLiked] = useState(() => new Set());
+  const [copied, setCopied] = useState(false);
   const [muted, setMuted] = useState(false);
   const [shuffle, setShuffle] = useState(false); // visual only — see note near handleNextClick
   const [repeatMode, setRepeatMode] = useState("off"); // "off" | "one" — implemented locally
@@ -443,7 +448,7 @@ export default function AudioPlayerBar() {
     if (activeTab !== "queue" || !expanded) setQueueScrolled(false);
   }, [activeTab, expanded]);
 
-  if (!currentTrack) return null;
+  if (!currentTrack || pathname?.startsWith("/share")) return null;
 
   const onPlayerReady = (event, initialVideoId) => {
     ytPlayerRef.current = event.target;
@@ -523,6 +528,47 @@ export default function AudioPlayerBar() {
       next.has(id) ? next.delete(id) : next.add(id);
       return next;
     });
+  };
+
+  const handleShare = async () => {
+    if (!currentTrack?.videoId) return;
+    const shareUrl = `${window.location.origin}/share/${encodeURIComponent(
+      currentTrack.videoId,
+    )}`;
+    const shareTitle = currentTrack?.name || "RadioTune";
+    const shareText = `This song is for you: ${shareTitle}${
+      artistName ? ` by ${artistName}` : ""
+    } on RadioTune`;
+
+    if (typeof navigator !== "undefined" && navigator.share) {
+      try {
+        await navigator.share({
+          title: shareTitle,
+          text: shareText,
+          url: shareUrl,
+        });
+        return;
+      } catch (err) {
+        if (err?.name === "AbortError") return;
+      }
+    }
+
+    try {
+      await navigator.clipboard.writeText(shareUrl);
+    } catch {
+      const textarea = document.createElement("textarea");
+      textarea.value = shareUrl;
+      textarea.style.position = "fixed";
+      textarea.style.opacity = "0";
+      document.body.appendChild(textarea);
+      textarea.focus();
+      textarea.select();
+      document.execCommand("copy");
+      document.body.removeChild(textarea);
+    }
+
+    setCopied(true);
+    setTimeout(() => setCopied(false), 2000);
   };
 
   const formatTime = (time) => {
@@ -696,6 +742,18 @@ export default function AudioPlayerBar() {
                     liked.has(currentTrack?.videoId) ? "currentColor" : "none"
                   }
                 />
+              </button>
+              <button
+                onClick={handleShare}
+                aria-label="Share this song"
+                title={copied ? "Link copied!" : "Share this song"}
+                className="text-zinc-400 hover:text-white transition"
+              >
+                {copied ? (
+                  <Check size={18} className="text-emerald-400" />
+                ) : (
+                  <Share2 size={17} />
+                )}
               </button>
               <button
                 onClick={() => setMuted((m) => !m)}
@@ -957,24 +1015,39 @@ export default function AudioPlayerBar() {
                     </p>
                   </div>
                   
-                  <button
-                    onClick={() => toggleLike(currentTrack?.videoId)}
-                    className="shrink-0"
-                  >
-                    <Heart
-                      size={22}
-                      className={
-                        liked.has(currentTrack?.videoId)
-                          ? "text-red-500"
-                          : "text-zinc-400 hover:text-white"
-                      }
-                      fill={
-                        liked.has(currentTrack?.videoId)
-                          ? "currentColor"
-                          : "none"
-                      }
-                    />
-                  </button>
+                  <div className="flex items-center gap-3 shrink-0">
+                    <button
+                      onClick={() => toggleLike(currentTrack?.videoId)}
+                      aria-label="Like this song"
+                      className="shrink-0 cursor-pointer"
+                    >
+                      <Heart
+                        size={22}
+                        className={
+                          liked.has(currentTrack?.videoId)
+                            ? "text-red-500"
+                            : "text-zinc-400 hover:text-white"
+                        }
+                        fill={
+                          liked.has(currentTrack?.videoId)
+                            ? "currentColor"
+                            : "none"
+                        }
+                      />
+                    </button>
+                    <button
+                      onClick={handleShare}
+                      aria-label="Share this song"
+                      title={copied ? "Link copied!" : "Share this song"}
+                      className="shrink-0 cursor-pointer text-zinc-400 hover:text-white transition"
+                    >
+                      {copied ? (
+                        <Check size={21} className="text-emerald-400" />
+                      ) : (
+                        <Share2 size={20} />
+                      )}
+                    </button>
+                  </div>
                 </div>
 
                   {/* Margin moved inside the grid wrapper to avoid layout snapping */}
