@@ -2,7 +2,7 @@
 
 import { useEffect, useRef, useState } from "react";
 import { useRouter } from "next/navigation";
-import { Bricolage_Grotesque, Inter } from "next/font/google";
+import { Bricolage_Grotesque } from "next/font/google";
 import { fetchSearch } from "@/utils/api";
 import { SearchIcon, Download } from "lucide-react";
 import { MOBILE_APP_DOWNLOAD_URL } from "@/config/mobileApp";
@@ -10,12 +10,6 @@ import ThemeToggle from "./components/ThemeToggle";
 
 const display = Bricolage_Grotesque({
   subsets: ["latin"],
-  weight: ["500", "600", "700"],
-});
-
-const grotesk = Inter({
-  subsets: ["latin"],
-  weight: ["400", "500", "700"],
 });
 
 export default function Home() {

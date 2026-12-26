@@ -66,7 +66,7 @@ useEffect(() => {
   return () => clearTimeout(delayDebounceFn);
 }, [query]);
 
-  if (pathname === '/') return null;
+  if (pathname === '/' || pathname?.startsWith('/share')) return null;
 
 
   const handleInput = (e) => {
