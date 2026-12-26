@@ -1,6 +1,7 @@
 "use client";
 
 import { useEffect, useRef, useState } from "react";
+import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { Bricolage_Grotesque } from "next/font/google";
 import { fetchSearch } from "@/utils/api";
@@ -60,7 +61,12 @@ export default function Home() {
         </div>
 
         <section className="relative z-20 max-w-2xl mx-auto px-6 pt-20 sm:pt-28 pb-16 text-center">
-          <span className="text-sm text-[#5B5F6E] font-semibold">Brave browser is recommended for the best experience</span>
+          <Link
+            href="/developers"
+            className="inline-block text-sm text-[#5B5F6E] hover:text-(--theme-text) font-semibold underline decoration-[#5B5F6E]/40 underline-offset-4 hover:decoration-current transition-colors mb-1"
+          >
+            Visit developers
+          </Link>
           <p className="text-sm tracking-wide text-[#5B5F6E] mb-4">
             Turn a half-remembered feeling into a full-blown playlist.
           </p>
