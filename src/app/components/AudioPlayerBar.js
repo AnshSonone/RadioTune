@@ -914,13 +914,11 @@ export default function AudioPlayerBar() {
                       opacity-0, or 0x0) so the browser treats this tab as
                       actively playing audio while backgrounded / locked. */}
                   <div className="flex items-center justify-between gap-4 w-full">
-                    <div className="relative w-48 h-48 sm:w-42 sm:h-42 mb-5 sm:mb-3 rounded-xl overflow-hidden shadow-2xl bg-black shrink-0">
+                    <div className="relative isolate w-48 h-48 sm:w-42 sm:h-42 mb-5 sm:mb-3 rounded-xl overflow-hidden shadow-2xl bg-zinc-900 shrink-0">
+                      {/* Keep the YouTube iframe mounted strictly behind the poster at a real size for background playback */}
                       <div
-                        className={`absolute pointer-events-none bg-black transition-all duration-300 ${
-                          activeTab === "lyrics"
-                            ? "inset-x-0 top-0 h-16"
-                            : "inset-0"
-                        }`}
+                        className="absolute inset-0 -z-10 pointer-events-none bg-black overflow-hidden"
+                        aria-hidden="true"
                       >
                         <PersistentYouTube
                           key="persistent-yt-player"
@@ -937,16 +935,40 @@ export default function AudioPlayerBar() {
                             );
                             dispatch(nextTrack());
                           }}
-                          className="w-full h-full"
-                          iframeClassName="w-full h-full"
+                          className="w-full h-full pointer-events-none"
+                          iframeClassName="w-full h-full pointer-events-none"
                           title={currentTrack?.name || "YouTube player"}
                         />
                       </div>
 
+                      {/* Opaque GPU-composited webp poster overlay — never lets YouTube controls flash during seek */}
+                      <div className="absolute inset-0 z-10 transform-gpu bg-zinc-900 flex items-center justify-center">
+                        {currentTrack?.videoId ? (
+                          <Image
+                            src={`https://i.ytimg.com/vi_webp/${currentTrack.videoId}/sddefault.webp`}
+                            fill
+                            sizes="(max-width: 640px) 192px, 168px"
+                            unoptimized
+                            className="object-cover"
+                            alt={currentTrack?.name || "Song poster"}
+                          />
+                        ) : thumbnailUrl ? (
+                          <Image
+                            src={thumbnailUrl}
+                            fill
+                            sizes="(max-width: 640px) 192px, 168px"
+                            className="object-cover"
+                            alt={currentTrack?.name || "Song poster"}
+                          />
+                        ) : (
+                          <Music size={48} className="text-zinc-500" />
+                        )}
+                      </div>
+
                       {activeTab === "lyrics" && (
-                        <div className="absolute inset-x-0 top-16 bottom-0 overflow-y-auto no-scrollbar py-3 px-1">
+                        <div className="absolute inset-0 z-20 bg-black/75 backdrop-blur-xs overflow-y-auto no-scrollbar py-3 px-2">
                           {lyricsLoading ? (
-                            <p className="text-sm text-zinc-500 text-center mt-8">
+                            <p className="text-sm text-zinc-400 text-center mt-8">
                               Loading lyrics...
                             </p>
                           ) : normalizedLyrics.length !== 0 ? (
@@ -966,7 +988,7 @@ export default function AudioPlayerBar() {
                               </p>
                             ))
                           ) : (
-                            <p className="text-sm text-zinc-500 text-center mt-8">
+                            <p className="text-sm text-zinc-400 text-center mt-8">
                               Lyrics aren't available for this track yet.
                             </p>
                           )}
