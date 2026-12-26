@@ -13,6 +13,24 @@ export default function ShareSongPlayer({ song }) {
   const [isPlaying, setIsPlaying] = useState(false);
   const [currentTime, setCurrentTime] = useState(0);
   const [duration, setDuration] = useState(song?.duration || 0);
+  const [posterIndex, setPosterIndex] = useState(0);
+
+  const posterCandidates = [
+    song?.thumbnailUrl,
+    song?.videoId
+      ? `https://i.ytimg.com/vi_webp/${song.videoId}/sddefault.webp`
+      : null,
+    song?.videoId ? `https://i.ytimg.com/vi/${song.videoId}/hqdefault.jpg` : null,
+    song?.videoId ? `https://i.ytimg.com/vi/${song.videoId}/mqdefault.jpg` : null,
+  ].filter((url, idx, arr) => Boolean(url) && arr.indexOf(url) === idx);
+
+  const activePosterUrl = posterCandidates[posterIndex] || "";
+
+  const handlePosterError = () => {
+    setPosterIndex((prev) =>
+      prev < posterCandidates.length ? prev + 1 : prev,
+    );
+  };
 
   const opts = {
     width: "100%",
@@ -99,15 +117,16 @@ export default function ShareSongPlayer({ song }) {
       style={{ fontFamily: '"Helvetica Neue", Helvetica, Arial, sans-serif' }}
     >
       {/* Blurred ambient background */}
-      {song?.thumbnailUrl && (
+      {activePosterUrl && (
         <div className="pointer-events-none absolute inset-0 overflow-hidden">
           <Image
-            src={song.thumbnailUrl}
+            src={activePosterUrl}
             alt=""
             fill
             priority
             unoptimized
             sizes="100vw"
+            onError={handlePosterError}
             className="object-cover scale-115 blur-3xl saturate-150 brightness-[0.45]"
           />
         </div>
@@ -120,29 +139,30 @@ export default function ShareSongPlayer({ song }) {
           This song is for you
         </p>
 
-        {/* Clean album poster — YouTube player stays mounted behind it for audio */}
-        <div className="relative w-[min(62vw,34dvh,16.5rem)] aspect-square rounded-2xl overflow-hidden bg-zinc-900 shadow-[0_20px_56px_rgba(0,0,0,0.65)] ring-1 ring-white/10 shrink-0">
-          <div className="absolute inset-0 pointer-events-none" aria-hidden="true">
+        {/* Clean album poster — YouTube player stays mounted strictly behind it for audio */}
+        <div className="relative isolate w-[min(62vw,34dvh,16.5rem)] aspect-square rounded-2xl overflow-hidden bg-zinc-900 shadow-[0_20px_56px_rgba(0,0,0,0.65)] ring-1 ring-white/10 shrink-0">
+          <div className="absolute inset-0 -z-10 pointer-events-none overflow-hidden" aria-hidden="true">
             <YouTube
               videoId={song.videoId}
               opts={opts}
               onReady={handleReady}
               onStateChange={handleStateChange}
-              className="w-full h-full"
-              iframeClassName="w-full h-full"
+              className="w-full h-full pointer-events-none"
+              iframeClassName="w-full h-full pointer-events-none"
               title={song.name || "Shared song player"}
             />
           </div>
 
-          <div className="relative z-10 w-full h-full bg-zinc-900 flex items-center justify-center">
-            {song?.thumbnailUrl ? (
+          <div className="absolute inset-0 z-10 transform-gpu bg-zinc-900 flex items-center justify-center">
+            {activePosterUrl ? (
               <Image
-                src={song.thumbnailUrl}
+                src={activePosterUrl}
                 alt={song.name || "Album cover"}
                 fill
                 priority
                 unoptimized
                 sizes="(max-width: 640px) 62vw, 264px"
+                onError={handlePosterError}
                 className="object-cover"
               />
             ) : (
