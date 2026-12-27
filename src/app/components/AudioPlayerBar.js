@@ -1,5 +1,3 @@
-
-
 "use client";
 
 import { useEffect, useMemo, useRef, useState } from "react";
@@ -35,46 +33,13 @@ import {
 } from "lucide-react";
 import Image from "next/image";
 import YouTube from "react-youtube";
-import { fetchLyricsData, fetchNextSongs, fetchSongsData } from "@/utils/api";
+import { fetchNextSongs, fetchSongsData } from "@/utils/api";
+import { fetchLrclib } from "@/utils/Lrclib";
 import QueueList from "./QueueList";
 import {
   startBackgroundAudio,
   stopBackgroundAudio,
 } from "@/utils/backgroundAudio";
-
-// Turns whatever fetchLyricsData gives us into a consistent
-// [{ time, text }] shape so we can highlight the line that matches
-// playback position. If the source already has timestamps (time /
-// startTime, common LRC-style fields) those are used as-is for a real
-// karaoke sync. If it's just plain strings, we spread them evenly across
-// the track's duration — not perfectly accurate, but it still gives a
-// moving, "currently singing" line instead of a static wall of text.
-function normalizeLyrics(raw, duration) {
-  if (!raw || raw.length === 0) return [];
-
-  const first = raw[0];
-  const hasTimestamps =
-    first &&
-    typeof first === "object" &&
-    ("time" in first || "startTime" in first);
-
-  if (hasTimestamps) {
-    return raw
-      .map((line) => ({
-        time: Number(line.time ?? line.startTime ?? 0),
-        text: line.text ?? line.line ?? "",
-      }))
-      .sort((a, b) => a.time - b.time);
-  }
-
-  const total = duration > 0 ? duration : raw.length * 4; // ~4s/line fallback before duration is known
-  const step = total / raw.length;
-
-  return raw.map((line, idx) => ({
-    time: idx * step,
-    text: typeof line === "string" ? line : line?.text || "",
-  }));
-}
 
 // Normalizes fetchNextSongs' response into the track shape the rest of
 // the app expects. Adjust the field names here if your unofficial API's
@@ -132,8 +97,8 @@ export default function AudioPlayerBar() {
 
   const [currentTime, setCurrentTime] = useState(0);
   const [duration, setDuration] = useState(0);
-  const [lyrics, setLyrics] = useState([]);
-  const [lyricsLoading, setLyricsLoading] = useState(false);
+  const [lyricsData, setLyricsData] = useState({ videoId: null, type: "none", lines: [] });
+  const [lyricTime, setLyricTime] = useState(0);
   const [currentTrackData, setcurrentTrackData] = useState(null);
 
   // ---- local UI state ----
@@ -144,12 +109,11 @@ export default function AudioPlayerBar() {
   const [muted, setMuted] = useState(false);
   const [shuffle, setShuffle] = useState(false); // visual only — see note near handleNextClick
   const [repeatMode, setRepeatMode] = useState("off"); // "off" | "one" — implemented locally
-  const [queueScrolled, setQueueScrolled] = useState(false)
+  const [queueScrolled, setQueueScrolled] = useState(false);
 
   const ytPlayerRef = useRef(null);
-  const lyricsRequestIdRef = useRef(0); // guards against stale/out-of-order lyric responses
   const lyricsBoxRef = useRef(null); // scroll container for the small in-place lyrics box
-  const queueScrollRef = useRef(null)
+  const queueScrollRef = useRef(null);
   const lyricLineRefs = useRef([]); // DOM refs for each lyric line, so the active one can be scrolled into view
   const autoQueuedTrackRef = useRef(null); // last track we already fetched "next songs" for — avoids refetching on every render
   const hasMountedTrackRef = useRef(false); // lets us skip auto-expand for whatever track is already loaded on first mount
@@ -165,17 +129,21 @@ export default function AudioPlayerBar() {
       const data = await fetchSongsData(currentTrack?.videoId);
 
       if (data) setcurrentTrackData(data);
-      console.log(currentTrackData)
+      console.log(currentTrackData);
     };
 
     fetchSong();
-  }, [currentTrack]);  
+  }, [currentTrack]);
 
-  const thumbnailUrl = 
+  const thumbnailUrl =
     currentTrack?.thumbnails?.[1]?.url ||
-    (typeof currentTrack?.thumbnails === "string" ? currentTrack.thumbnails : "");
+    (typeof currentTrack?.thumbnails === "string"
+      ? currentTrack.thumbnails
+      : "");
 
-  const artistName = currentTrackData?.artist?.name?.slice(0, 44) || currentTrack?.artist?.name?.slice(0, 44);
+  const artistName =
+    currentTrackData?.artist?.name?.slice(0, 44) ||
+    currentTrack?.artist?.name?.slice(0, 44);
 
   useEffect(() => {
     queueRef.current = queue;
@@ -193,9 +161,7 @@ export default function AudioPlayerBar() {
       startBackgroundAudio({
         title: currentTrack?.name,
         artist:
-          currentTrackData?.artist?.name ||
-          currentTrack?.artist?.name ||
-          "",
+          currentTrackData?.artist?.name || currentTrack?.artist?.name || "",
       });
     } else {
       stopBackgroundAudio();
@@ -236,7 +202,8 @@ export default function AudioPlayerBar() {
   useEffect(() => {
     const videoId = currentTrack?.videoId;
     const player = ytPlayerRef.current;
-    if (!videoId || !player || typeof player.loadVideoById !== "function") return;
+    if (!videoId || !player || typeof player.loadVideoById !== "function")
+      return;
     if (loadedVideoIdRef.current === videoId) return;
 
     loadedVideoIdRef.current = videoId;
@@ -283,35 +250,49 @@ export default function AudioPlayerBar() {
     setExpanded(true);
   }, [currentTrack?.videoId]);
 
-  // Lyrics now follow whichever track is actually playing: as soon as the
-  // track changes we clear the old lyrics, and if the lyrics tab is open we
-  // immediately fetch the new track's lyrics. A request id guards against a
-  // slow response for a previous song landing after the user has skipped on.
+  // Fetch from LRCLIB when the lyrics tab is open. The YouTube duration is
+  // needed to pick the record whose timestamps match this exact cut, so wait
+  // (up to 8s) for the player to report it for the current video.
   useEffect(() => {
-    setLyrics([]);
-    setLyricsLoading(false);
+    const videoId = currentTrack?.videoId;
+    if (activeTab !== "lyrics" || !videoId) return;
+    if (lyricsData.videoId === videoId && lyricsData.type !== "error") return;
 
-    if (activeTab !== "lyrics" || !currentTrack?.videoId || lyrics.length > 0) return;
+    const controller = new AbortController();
+    let timer;
+    let tries = 0;
 
-    const requestId = ++lyricsRequestIdRef.current;
-    setLyricsLoading(true);
+    const load = () => {
+      const player = ytPlayerRef.current;
+      const ready = player?.getVideoData?.()?.video_id === videoId;
+      const length = ready ? player.getDuration() : 0;
+      if (!length && tries++ < 16) {
+        timer = setTimeout(load, 500);
+        return;
+      }
 
-    fetchLyricsData(currentTrack.videoId)
-      .then((data) => {
-        if (lyricsRequestIdRef.current !== requestId) return; // stale response, ignore
-        setLyrics(data || []);
-      })
-      .catch(() => {
-        if (lyricsRequestIdRef.current !== requestId) return;
-        setLyrics([]);
-      })
-      .finally(() => {
-        if (lyricsRequestIdRef.current !== requestId) return;
-        setLyricsLoading(false);
-      });
+      fetchLrclib(
+        {
+          title: currentTrack.name,
+          artist: currentTrack.artist?.name,
+          duration: length,
+        },
+        controller.signal,
+      )
+        .then((result) => setLyricsData({ videoId, ...result }))
+        .catch((err) => {
+          if (err.name === "AbortError") return;
+          setLyricsData({ videoId, type: "error", lines: [] });
+        });
+    };
+
+    load();
+    return () => {
+      clearTimeout(timer);
+      controller.abort();
+    };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [currentTrack?.videoId, activeTab]);
-
 
   // Auto-fill the queue with "up next" songs whenever the playing track
   // changes — keyed only on currentTrack.videoId, so switching tabs or
@@ -342,35 +323,50 @@ export default function AudioPlayerBar() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [currentTrack]);
 
-  const normalizedLyrics = useMemo(
-    () => normalizeLyrics(lyrics, duration),
-    [lyrics, duration],
-  );
+  const lyricsReady = lyricsData.videoId === currentTrack?.videoId;
+  const lyricLines = lyricsReady ? lyricsData.lines : [];
+  const isSynced = lyricsReady && lyricsData.type === "synced";
 
-  // Which line is being sung right now, based on playback position.
+  // The seek bar updates once a second, which is too coarse for lyrics.
+  useEffect(() => {
+    if (activeTab !== "lyrics" || !isSynced) return;
+    const tick = () => {
+      const time = ytPlayerRef.current?.getCurrentTime?.();
+      if (typeof time === "number") setLyricTime(time);
+    };
+    tick();
+    const interval = setInterval(tick, 200);
+    return () => clearInterval(interval);
+  }, [activeTab, isSynced, currentTrack?.videoId]);
+
+  // Which line is being sung right now (-1 during the intro).
   const activeLyricIndex = useMemo(() => {
-    if (!normalizedLyrics.length) return -1;
-    let idx = 0;
-    for (let i = 0; i < normalizedLyrics.length; i++) {
-      if (normalizedLyrics[i].time <= currentTime) idx = i;
+    if (!isSynced) return -1;
+    let idx = -1;
+    for (let i = 0; i < lyricLines.length; i++) {
+      if (lyricLines[i].time <= lyricTime) idx = i;
       else break;
     }
     return idx;
-  }, [normalizedLyrics, currentTime]);
+  }, [isSynced, lyricLines, lyricTime]);
 
   // Keep the active line centered in view as it advances, karaoke-style.
   useEffect(() => {
     if (activeTab !== "lyrics") return;
     const container = lyricsBoxRef.current;
+    if (!container) return;
     const activeEl = lyricLineRefs.current[activeLyricIndex];
-    if (!container || !activeEl) return;
+    if (!activeEl) {
+      container.scrollTo({ top: 0 });
+      return;
+    }
 
     const targetTop =
       activeEl.offsetTop -
       container.clientHeight / 2 +
       activeEl.clientHeight / 2;
     container.scrollTo({ top: Math.max(targetTop, 0), behavior: "smooth" });
-  }, [activeLyricIndex, activeTab]);
+  }, [activeLyricIndex, activeTab, lyricsData.videoId]);
 
   // Safety net for the freeze/wake gap: when the tab becomes visible again,
   // check whether the YT player already finished the track while we were
@@ -442,7 +438,6 @@ export default function AudioPlayerBar() {
       document.removeEventListener("visibilitychange", handleVisibilityChange);
     };
   }, [repeatMode, dispatch]);
-
 
   useEffect(() => {
     if (activeTab !== "queue" || !expanded) setQueueScrolled(false);
@@ -591,7 +586,7 @@ export default function AudioPlayerBar() {
   const VolIcon =
     muted || volume === 0 ? VolumeX : volume < 0.5 ? Volume1 : Volume2;
 
-  const now = new Date()
+  const now = new Date();
 
   return (
     <>
@@ -669,8 +664,9 @@ export default function AudioPlayerBar() {
                   onClick={() => dispatch(setPlaying(!isPlaying))}
                   className="w-8 h-8 rounded-full bg-white text-black flex items-center justify-center hover:scale-105 transition"
                 >
-                  {!duration ? <LoaderCircle size={14} className="animate-spin"/> :
-                  isPlaying ? (
+                  {!duration ? (
+                    <LoaderCircle size={14} className="animate-spin" />
+                  ) : isPlaying ? (
                     <Pause size={16} fill="black" />
                   ) : (
                     <Play size={16} fill="black" className="ml-0.5" />
@@ -720,8 +716,9 @@ export default function AudioPlayerBar() {
               onClick={() => dispatch(setPlaying(!isPlaying))}
               className="sm:hidden w-9 h-9 rounded-full bg-white text-black flex items-center justify-center shrink-0"
             >
-              {!duration ? <LoaderCircle size={30} className="animate-spin"/> :
-              isPlaying ? (
+              {!duration ? (
+                <LoaderCircle size={30} className="animate-spin" />
+              ) : isPlaying ? (
                 <Pause size={16} fill="black" />
               ) : (
                 <Play size={16} fill="black" className="ml-0.5" />
@@ -887,8 +884,9 @@ export default function AudioPlayerBar() {
                       onClick={() => dispatch(setPlaying(!isPlaying))}
                       className="w-8 h-8 rounded-full bg-white text-black flex items-center justify-center shrink-0 hover:scale-105 active:scale-95 transition-transform"
                     >
-                      {!duration ? <LoaderCircle size={14} className="animate-spin"/> :
-                      isPlaying ? (
+                      {!duration ? (
+                        <LoaderCircle size={14} className="animate-spin" />
+                      ) : isPlaying ? (
                         <Pause size={14} fill="black" />
                       ) : (
                         <Play size={14} fill="black" className="ml-0.5" />
@@ -966,21 +964,24 @@ export default function AudioPlayerBar() {
                       </div>
 
                       {activeTab === "lyrics" && (
-                        <div className="absolute inset-0 z-20 bg-black/75 backdrop-blur-xs overflow-y-auto no-scrollbar py-3 px-2">
-                          {lyricsLoading ? (
-                            <p className="text-sm text-zinc-400 text-center mt-8">
+                        <div
+                          ref={lyricsBoxRef}
+                          className="absolute inset-0 z-20 bg-black/75 backdrop-blur-xs overflow-y-auto no-scrollbar py-[45%] px-2"
+                        >
+                          {!lyricsReady ? (
+                            <p className="text-sm text-zinc-400 text-center">
                               Loading lyrics...
                             </p>
-                          ) : normalizedLyrics.length !== 0 ? (
-                            normalizedLyrics.map((line, idx) => (
+                          ) : lyricLines.length !== 0 ? (
+                            lyricLines.map((line, idx) => (
                               <p
                                 key={idx}
                                 ref={(el) => {
                                   lyricLineRefs.current[idx] = el;
                                 }}
-                                className={`text-center py-0.5 transition-all duration-300 ease-out font-bold text-sm ${
+                                className={`text-center py-1 transition-all duration-300 ease-out font-bold text-sm ${
                                   idx === activeLyricIndex
-                                    ? "text-white"
+                                    ? "text-white scale-105"
                                     : "text-white/50"
                                 }`}
                               >
@@ -988,8 +989,12 @@ export default function AudioPlayerBar() {
                               </p>
                             ))
                           ) : (
-                            <p className="text-sm text-zinc-400 text-center mt-8">
-                              Lyrics aren't available for this track yet.
+                            <p className="text-sm text-zinc-400 text-center">
+                              {lyricsData.type === "instrumental"
+                                ? "♪ Instrumental"
+                                : lyricsData.type === "error"
+                                  ? "Couldn't load lyrics. Reopen this tab to retry."
+                                  : "Lyrics aren't available for this track yet."}
                             </p>
                           )}
                         </div>
@@ -998,146 +1003,151 @@ export default function AudioPlayerBar() {
 
                     {/* Vertical volume slider — the panel's only volume control
                       now that the mini bar unmounts while expanded. */}
-                  <div className="flex flex-col items-center gap-2 shrink-0 mb-5 sm:mb-3 ">
-                    <button
-                      onClick={() => setMuted((m) => !m)}
-                      className="text-zinc-300 hover:text-white"
-                      aria-label={muted ? "Unmute" : "Mute"}
-                    >
-                      <VolIcon size={16} />
-                    </button>
-                    <div className="relative h-40 sm:h-36 w-6">
-                      <input
-                        type="range"
-                        min={0}
-                        max={1}
-                        step={0.01}
-                        value={muted ? 0 : volume}
-                        onChange={handleVolume}
-                        style={{
-                          background: getVoluneBackground(muted ? 0 : volume, 1),
-                          width: "9rem",
-                        }}
-                        className="absolute top-1/2 left-1/2 h-1 -translate-x-1/2 -translate-y-1/2 -rotate-90 rounded appearance-none cursor-pointer accent-white"
-
-                        aria-label="Volume"
-                        aria-orientation="vertical"
-                      />
+                    <div className="flex flex-col items-center gap-2 shrink-0 mb-5 sm:mb-3 ">
+                      <button
+                        onClick={() => setMuted((m) => !m)}
+                        className="text-zinc-300 hover:text-white"
+                        aria-label={muted ? "Unmute" : "Mute"}
+                      >
+                        <VolIcon size={16} />
+                      </button>
+                      <div className="relative h-40 sm:h-36 w-6">
+                        <input
+                          type="range"
+                          min={0}
+                          max={1}
+                          step={0.01}
+                          value={muted ? 0 : volume}
+                          onChange={handleVolume}
+                          style={{
+                            background: getVoluneBackground(
+                              muted ? 0 : volume,
+                              1,
+                            ),
+                            width: "9rem",
+                          }}
+                          className="absolute top-1/2 left-1/2 h-1 -translate-x-1/2 -translate-y-1/2 -rotate-90 rounded appearance-none cursor-pointer accent-white"
+                          aria-label="Volume"
+                          aria-orientation="vertical"
+                        />
+                      </div>
                     </div>
                   </div>
-                </div>
 
-                <div className="w-full flex items-center justify-between gap-3">
-                  <div className="min-w-0">
-                    <h3 className="text-lg sm:text-base font-bold truncate">
-                      {currentTrack?.name.slice(0, 30)}...
-                    </h3>
-                    <p className="text-sm text-zinc-400 truncate">
-                      {artistName}...
-                    </p>
+                  <div className="w-full flex items-center justify-between gap-3">
+                    <div className="min-w-0">
+                      <h3 className="text-lg sm:text-base font-bold truncate">
+                        {currentTrack?.name.slice(0, 30)}...
+                      </h3>
+                      <p className="text-sm text-zinc-400 truncate">
+                        {artistName}...
+                      </p>
+                    </div>
+
+                    <div className="flex items-center gap-3 shrink-0">
+                      <button
+                        onClick={() => toggleLike(currentTrack?.videoId)}
+                        aria-label="Like this song"
+                        className="shrink-0 cursor-pointer"
+                      >
+                        <Heart
+                          size={22}
+                          className={
+                            liked.has(currentTrack?.videoId)
+                              ? "text-red-500"
+                              : "text-zinc-400 hover:text-white"
+                          }
+                          fill={
+                            liked.has(currentTrack?.videoId)
+                              ? "currentColor"
+                              : "none"
+                          }
+                        />
+                      </button>
+                      <button
+                        onClick={handleShare}
+                        aria-label="Share this song"
+                        title={copied ? "Link copied!" : "Share this song"}
+                        className="shrink-0 cursor-pointer text-zinc-400 hover:text-white transition"
+                      >
+                        {copied ? (
+                          <Check size={21} className="text-emerald-400" />
+                        ) : (
+                          <Share2 size={20} />
+                        )}
+                      </button>
+                    </div>
                   </div>
-                  
-                  <div className="flex items-center gap-3 shrink-0">
-                    <button
-                      onClick={() => toggleLike(currentTrack?.videoId)}
-                      aria-label="Like this song"
-                      className="shrink-0 cursor-pointer"
-                    >
-                      <Heart
-                        size={22}
-                        className={
-                          liked.has(currentTrack?.videoId)
-                            ? "text-red-500"
-                            : "text-zinc-400 hover:text-white"
-                        }
-                        fill={
-                          liked.has(currentTrack?.videoId)
-                            ? "currentColor"
-                            : "none"
-                        }
-                      />
-                    </button>
-                    <button
-                      onClick={handleShare}
-                      aria-label="Share this song"
-                      title={copied ? "Link copied!" : "Share this song"}
-                      className="shrink-0 cursor-pointer text-zinc-400 hover:text-white transition"
-                    >
-                      {copied ? (
-                        <Check size={21} className="text-emerald-400" />
-                      ) : (
-                        <Share2 size={20} />
-                      )}
-                    </button>
-                  </div>
-                </div>
 
                   {/* Margin moved inside the grid wrapper to avoid layout snapping */}
                   <div className="w-full mt-4">
-                  <input
-                    type="range"
-                    min={0}
-                    max={duration || 0}
-                    value={currentTime ?? 0}
-                    onChange={handleSeek}
-                    style={{
-                      background: getTrackBackground(currentTime, duration),
-                    }}
-                    className="w-full h-1 rounded appearance-none cursor-pointer accent-white"
-                  />
-                  <div className="flex justify-between text-[11px] text-zinc-400 mt-1">
-                    <span>{formatTime(currentTime)}</span>
-                    <span>{formatTime(duration)}</span>
+                    <input
+                      type="range"
+                      min={0}
+                      max={duration || 0}
+                      value={currentTime ?? 0}
+                      onChange={handleSeek}
+                      style={{
+                        background: getTrackBackground(currentTime, duration),
+                      }}
+                      className="w-full h-1 rounded appearance-none cursor-pointer accent-white"
+                    />
+                    <div className="flex justify-between text-[11px] text-zinc-400 mt-1">
+                      <span>{formatTime(currentTime)}</span>
+                      <span>{formatTime(duration)}</span>
+                    </div>
                   </div>
-                </div>
 
-                <div className="flex items-center justify-center gap-6 mt-4">
-                  <button
-                    onClick={() => setShuffle((s) => !s)}
-                    className={
-                      shuffle ? "text-white" : "text-zinc-400 hover:text-white"
-                    }
-                  >
-                    <Shuffle size={18} />
-                  </button>
-                  <button
-                    onClick={() => dispatch(prevTrack())}
-                    className="text-white hover:scale-105 transition"
-                  >
-                    <SkipBack size={24} fill="currentColor" />
-                  </button>
-                  <button
-                    onClick={() => dispatch(setPlaying(!isPlaying))}
-                    className="w-14 h-14 bg-white text-black rounded-full flex items-center justify-center hover:scale-105 transition"
-                  >
-                    {!duration ? <LoaderCircle size={30} className="animate-spin" /> :
-                    isPlaying ? (
-                      <Pause size={24} fill="black" />
-                    ) : (
-                      <Play size={24} fill="black" className="ml-1" />
-                    )}
-                  </button>
-                  <button
-                    onClick={handleNextClick}
-                    className="text-white hover:scale-105 transition"
-                  >
-                    <SkipForward size={24} fill="currentColor" />
-                  </button>
-                  <button
-                    onClick={cycleRepeat}
-                    className={
-                      repeatMode !== "off"
-                        ? "text-white"
-                        : "text-zinc-400 hover:text-white"
-                    }
-                  >
-                    {repeatMode === "one" ? (
-                      <Repeat1 size={18} />
-                    ) : (
-                      <Repeat size={18} />
-                    )}
-                  </button>
-                </div>
+                  <div className="flex items-center justify-center gap-6 mt-4">
+                    <button
+                      onClick={() => setShuffle((s) => !s)}
+                      className={
+                        shuffle
+                          ? "text-white"
+                          : "text-zinc-400 hover:text-white"
+                      }
+                    >
+                      <Shuffle size={18} />
+                    </button>
+                    <button
+                      onClick={() => dispatch(prevTrack())}
+                      className="text-white hover:scale-105 transition"
+                    >
+                      <SkipBack size={24} fill="currentColor" />
+                    </button>
+                    <button
+                      onClick={() => dispatch(setPlaying(!isPlaying))}
+                      className="w-14 h-14 bg-white text-black rounded-full flex items-center justify-center hover:scale-105 transition"
+                    >
+                      {!duration ? (
+                        <LoaderCircle size={30} className="animate-spin" />
+                      ) : isPlaying ? (
+                        <Pause size={24} fill="black" />
+                      ) : (
+                        <Play size={24} fill="black" className="ml-1" />
+                      )}
+                    </button>
+                    <button
+                      onClick={handleNextClick}
+                      className="text-white hover:scale-105 transition"
+                    >
+                      <SkipForward size={24} fill="currentColor" />
+                    </button>
+                    <button
+                      onClick={cycleRepeat}
+                      className={
+                        repeatMode !== "off"
+                          ? "text-white"
+                          : "text-zinc-400 hover:text-white"
+                      }
+                    >
+                      {repeatMode === "one" ? (
+                        <Repeat1 size={18} />
+                      ) : (
+                        <Repeat size={18} />
+                      )}
+                    </button>
+                  </div>
                 </div>
               </div>
             </div>
