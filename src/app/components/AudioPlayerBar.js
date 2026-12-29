@@ -327,15 +327,17 @@ export default function AudioPlayerBar() {
   const lyricLines = lyricsReady ? lyricsData.lines : [];
   const isSynced = lyricsReady && lyricsData.type === "synced";
 
+  const LYRIC_LEAD = 1
+
   // The seek bar updates once a second, which is too coarse for lyrics.
   useEffect(() => {
     if (activeTab !== "lyrics" || !isSynced) return;
     const tick = () => {
       const time = ytPlayerRef.current?.getCurrentTime?.();
-      if (typeof time === "number") setLyricTime(time);
+      if (typeof time === "number") setLyricTime(time + LYRIC_LEAD);
     };
     tick();
-    const interval = setInterval(tick, 200);
+    const interval = setInterval(tick, 100);
     return () => clearInterval(interval);
   }, [activeTab, isSynced, currentTrack?.videoId]);
 
